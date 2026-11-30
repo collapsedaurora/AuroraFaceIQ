@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Face Analysis</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#14161a;--card:#1d2026;--text:#eceef2;--mute:#8b92a0;--acc:#7cc4ff;--line:#2a2e36}
+@media (prefers-color-scheme:light){:root{--bg:#f4f5f7;--card:#fff;--text:#14161a;--mute:#6b7280;--acc:#1b7fd1;--line:#e2e5ea}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+main{max-width:480px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:26px;font-weight:600;margin:0 0 4px}
+p.sub{color:var(--mute);margin:0 0 20px}
+.card{background:var(--card);border-radius:16px;padding:16px;margin-bottom:12px}
+.seg{display:flex;gap:8px}
+.seg button{flex:1}
+button,.drop{font:inherit;border:1px solid var(--line);background:transparent;color:var(--text);border-radius:12px;padding:12px;cursor:pointer}
+button.on{background:var(--acc);border-color:var(--acc);color:#04121f;font-weight:600}
+button.main{width:100%;background:var(--acc);border-color:var(--acc);color:#04121f;font-weight:600;padding:14px}
+button:disabled{opacity:.4}
+button:focus-visible,.drop:focus-within{outline:2px solid var(--acc);outline-offset:2px}
+.drop{display:flex;align-items:center;gap:12px;min-height:84px;position:relative;overflow:hidden}
+.drop input{position:absolute;inset:0;opacity:0;cursor:pointer}
+.drop img{width:64px;height:64px;object-fit:cover;border-radius:10px}
+.drop small{color:var(--mute);display:block}
+.total{font-size:84px;font-weight:200;line-height:1;letter-spacing:-3px;margin:8px 0 0}
+.total span{font-size:20px;color:var(--mute);letter-spacing:0;font-weight:400}
+.row{margin:14px 0}
+.row div.h{display:flex;justify-content:space-between}
+.bar{height:6px;background:var(--line);border-radius:3px;margin-top:6px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--acc);border-radius:3px;transition:width .6s}
+.note{color:var(--mute);font-size:13px}
+.err{color:#ff7a7a;margin:8px 0}
+.hide{display:none}
+</style>
+</head>
+<body>
+<main>
+  <h1>Анализ лица</h1>
+  <p class="sub">Фото обрабатывается прямо на вашем устройстве и никуда не отправляется.</p>
+
+  <section id="setup">
+    <div class="card">
+      <div style="margin-bottom:8px">Пол (нужен для расчёта диморфизма)</div>
+      <div class="seg"><button id="gM" class="on">Мужской</button><button id="gF">Женский</button></div>
+    </div>
+    <label class="card drop"><input type="file" id="fFront" accept="image/*"><img id="pFront" class="hide" alt=""><div><b>Фото анфас</b><small id="tFront">Обязательно. Смотрите прямо, без очков и теней</small></div></label>
+    <label class="card drop"><input type="file" id="fSide" accept="image/*"><img id="pSide" class="hide" alt=""><div><b>Фото в профиль</b><small id="tSide">По желанию. Поворот около 45°</small></div></label>
+    <div id="err" class="err"></div>
+    <button class="main" id="go" disabled>Оценить</button>
+  </section>
+
+  <section id="result" class="hide">
+    <div class="card">
+      <div class="note" id="mode"></div>
+      <div class="total"><b id="tot">0</b><span> / 100</span></div>
+    </div>
+    <div class="card" id="bars"></div>
+    <p class="note">Это развлекательная геометрическая оценка по ключевым точкам лица, а не объективная мера красоты или здоровья.</p>
+    <button class="main" id="again">Загрузить другие фото</button>
+  </section>
+</main>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+
+const tg = window.Telegram?.WebApp; tg?.ready(); tg?.expand();
+const $ = id => document.getElementById(id);
+
+/* ---- Калибровка: меняйте эти числа, чтобы подгонять под референс ---- */
+const CFG = {
+  ideal: { thirds:1.0, wh:0.80, eyeSpace:1.0, noseW:1.0, lip:0.60, mouthNose:1.5, tilt:6 },
+  tol:   { thirds:0.25, wh:0.12, eyeSpace:0.25, noseW:0.25, lip:0.25, mouthNose:0.5, tilt:6, asym:0.06 },
+  jawAngle:[105,145],        // градусы: <=105 -> 100 баллов, >=145 -> 0
+  cheekJaw:[1.05,1.30],      // отношение ширины скул к ширине челюсти
+  male:{ jawRatio:[0.72,0.90], fwhr:[1.6,2.1], brow:[0.07,0.045], lowerFace:[0.40,0.50] }
+};
+
+const gauss = (v,i,t)=>100*Math.exp(-(((v-i)/t)**2));
+const lin = (v,[a,b])=>Math.max(0,Math.min(1,(v-a)/(b-a)));
+const avg = a=>a.reduce((s,x)=>s+x,0)/a.length;
+const d = (a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const ang = (c,a,b)=>{const v1=[a.x-c.x,a.y-c.y],v2=[b.x-c.x,b.y-c.y];
+  return Math.acos((v1[0]*v2[0]+v1[1]*v2[1])/(Math.hypot(...v1)*Math.hypot(...v2)))*180/Math.PI};
+
+function analyze(L, male, profile){
+  // выравниваем крен головы по линии глаз
+  const roll = Math.atan2(L[263].y-L[33].y, L[263].x-L[33].x);
+  const c=Math.cos(-roll), s=Math.sin(-roll);
+  const P = L.map(p=>({x:p.x*c-p.y*s, y:p.x*s+p.y*c}));
+  const W = d(P[234],P[454]), H = d(P[10],P[152]);
+  const eyeW = (d(P[33],P[133])+d(P[263],P[362]))/2;
+  const inter = d(P[133],P[362]);
+  const noseW = d(P[98],P[327]);
+  const mouthW = d(P[61],P[291]);
+  const jawW = d(P[58],P[288]);
+
+  // Гармония
+  const mid = (P[168].x+P[2].x+P[152].x)/3;
+  const pairs=[[33,263],[61,291],[234,454],[58,288],[105,334],[129,358]];
+  const asym = avg(pairs.map(([a,b])=>Math.abs((mid-P[a].x)-(P[b].x-mid))))/W;
+  const parts=[
+    gauss(d(P[168],P[2])/d(P[2],P[152]), CFG.ideal.thirds, CFG.tol.thirds),
+    gauss(W/H, CFG.ideal.wh, CFG.tol.wh)
+  ];
+  if(!profile) parts.push(gauss(asym,0,CFG.tol.asym),gauss(asym,0,CFG.tol.asym));
+  const harmony = avg(parts);
+
+  // Диморфизм (маскулинность 0..1; для женского пола инвертируется)
+  const M=CFG.male;
+  const browGap = (d(P[105],P[159])+d(P[334],P[386]))/2/H;
+  const fwhr = W/Math.abs(P[0].y-(P[105].y+P[334].y)/2);
+  const m = avg([lin(jawW/W,M.jawRatio), lin(fwhr,M.fwhr), lin(browGap,M.brow), lin(d(P[2],P[152])/H,M.lowerFace)]);
+  const dimorphism = 100*(male? m : 1-m);
+
+  // Угловатость
+  const jawA = (ang(P[58],P[172],P[132])+ang(P[288],P[397],P[361]))/2;
+  const angularity = 100*avg([1-lin(jawA,CFG.jawAngle), lin(W/jawW,CFG.cheekJaw)]);
+
+  // Черты лица
+  const tilt = (Math.atan2(P[133].y-P[33].y,Math.abs(P[133].x-P[33].x))+Math.atan2(P[362].y-P[263].y,Math.abs(P[362].x-P[263].x)))/2*180/Math.PI;
+  const features = avg([
+    gauss(tilt,CFG.ideal.tilt,CFG.tol.tilt),
+    gauss(inter/eyeW,CFG.ideal.eyeSpace,CFG.tol.eyeSpace),
+    gauss(noseW/inter,CFG.ideal.noseW,CFG.tol.noseW),
+    gauss(d(P[0],P[13])/d(P[14],P[17]),CFG.ideal.lip,CFG.tol.lip),
+    gauss(mouthW/noseW,CFG.ideal.mouthNose,CFG.tol.mouthNose)
+  ]);
+  return {harmony,dimorphism,angularity,features};
+}
+
+/* ---- Модель ---- */
+let landmarker;
+async function getModel(){
+  if(landmarker) return landmarker;
+  const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker = await FaceLandmarker.createFromOptions(fs,{
+    baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"},
+    runningMode:"IMAGE", numFaces:1
+  });
+  return landmarker;
+}
+const loadImg = file => new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=rej;i.src=URL.createObjectURL(file)});
+
+async function run(file, male, profile){
+  const img = await loadImg(file);
+  const r = (await getModel()).detect(img);
+  if(!r.faceLandmarks.length) throw new Error(profile
+    ? "Лицо в профиле не найдено. Повернитесь чуть меньше (около 45°) или оставьте только анфас."
+    : "Лицо не найдено. Нужно чёткое фото анфас при хорошем свете.");
+  const L = r.faceLandmarks[0].map(p=>({x:p.x*img.naturalWidth, y:p.y*img.naturalHeight}));
+  return analyze(L, male, profile);
+}
+
+/* ---- UI ---- */
+let male=true, front=null, side=null;
+const setG = m=>{male=m;$("gM").classList.toggle("on",m);$("gF").classList.toggle("on",!m)};
+$("gM").onclick=()=>setG(true); $("gF").onclick=()=>setG(false);
+const pick=(inp,img,txt,cb)=>$(inp).onchange=e=>{const f=e.target.files[0]; if(!f)return;
+  cb(f); $(img).src=URL.createObjectURL(f); $(img).classList.remove("hide"); $(txt).textContent=f.name; $("go").disabled=!front};
+pick("fFront","pFront","tFront",f=>front=f);
+pick("fSide","pSide","tSide",f=>side=f);
+
+$("go").onclick=async()=>{
+  $("err").textContent=""; $("go").disabled=true; $("go").textContent="Анализирую…";
+  try{
+    const a = await run(front,male,false);
+    const b = side ? await run(side,male,true) : null;
+    const res = Object.fromEntries(Object.keys(a).map(k=>[k, b? (a[k]+b[k])/2 : a[k]]));
+    show(res, !!b);
+  }catch(e){ $("err").textContent = e.message || "Не удалось обработать фото."; }
+  $("go").disabled=false; $("go").textContent="Оценить";
+};
+
+function show(r, both){
+  const names={harmony:"Гармония",dimorphism:"Диморфизм",angularity:"Угловатость",features:"Черты лица"};
+  const total = avg(Object.values(r));
+  $("mode").textContent = both ? "Среднее по анфасу и профилю" : "Только анфас";
+  $("tot").textContent = Math.round(total);
+  $("bars").innerHTML = Object.keys(names).map(k=>
+    `<div class="row"><div class="h"><span>${names[k]}</span><b>${Math.round(r[k])}</b></div><div class="bar"><i style="width:0" data-w="${r[k]}"></i></div></div>`).join("");
+  $("setup").classList.add("hide"); $("result").classList.remove("hide");
+  requestAnimationFrame(()=>document.querySelectorAll(".bar i").forEach(i=>i.style.width=i.dataset.w+"%"));
+}
+$("again").onclick=()=>{$("result").classList.add("hide");$("setup").classList.remove("hide")};
+</script>
+</body>
+</html>
