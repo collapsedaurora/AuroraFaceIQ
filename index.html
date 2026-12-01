@@ -43,10 +43,10 @@ button:focus-visible,.drop:focus-within{outline:2px solid var(--acc);outline-off
 
   <section id="setup">
     <div class="card">
-      <div style="margin-bottom:8px">Пол (нужен для расчёта диморфизма)</div>
+      <div style="margin-bottom:8px">Пол (нужен для расчёта диморфизма и гармонии)</div>
       <div class="seg"><button id="gM" class="on">Мужской</button><button id="gF">Женский</button></div>
     </div>
-    <label class="card drop"><input type="file" id="fFront" accept="image/*"><img id="pFront" class="hide" alt=""><div><b>Фото анфас</b><small id="tFront">Обязательно. Смотрите прямо, без очков и теней</small></div></label>
+    <label class="card drop"><input type="file" id="fFront" accept="image/*"><img id="pFront" class="hide" alt=""><div><b>Фото анфас</b><small id="tFront">Обязательно. Смотрите прямо, голова ровно, без очков и теней</small></div></label>
     <label class="card drop"><input type="file" id="fSide" accept="image/*"><img id="pSide" class="hide" alt=""><div><b>Фото в профиль</b><small id="tSide">По желанию. Поворот около 45°</small></div></label>
     <div id="err" class="err"></div>
     <button class="main" id="go" disabled>Оценить</button>
@@ -55,7 +55,7 @@ button:focus-visible,.drop:focus-within{outline:2px solid var(--acc);outline-off
   <section id="result" class="hide">
     <div class="card">
       <div class="note" id="mode"></div>
-      <div class="total"><b id="tot">0</b><span> / 100</span></div>
+      <div class="total"><b id="tot">0</b><span> / 10</span></div>
     </div>
     <div class="card" id="bars"></div>
     <p class="note">Это развлекательная геометрическая оценка по ключевым точкам лица, а не объективная мера красоты или здоровья.</p>
@@ -69,12 +69,106 @@ import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@m
 const tg = window.Telegram?.WebApp; tg?.ready(); tg?.expand();
 const $ = id => document.getElementById(id);
 
-/* ---- Калибровка: меняйте эти числа, чтобы подгонять под референс ---- */
+/* ============================================================
+   ИТОГОВАЯ ФОРМУЛА (НЕРУШИМАЯ КОНСТАНТА, не менять!)
+   A(P) = 0.4*Г + 0.2*Д + 0.25*У + 0.15*О,  отображается как A/10
+   Г — гармония, Д — диморфизм, У — угловатость, О — черты лица
+   (каждый параметр считается по шкале 0..100)
+   ============================================================ */
+const FINAL_WEIGHTS = Object.freeze({ harmony:0.4, dimorphism:0.2, angularity:0.25, features:0.15 });
+const finalScore = r =>
+  (FINAL_WEIGHTS.harmony*r.harmony + FINAL_WEIGHTS.dimorphism*r.dimorphism +
+   FINAL_WEIGHTS.angularity*r.angularity + FINAL_WEIGHTS.features*r.features) / 10;
+
+/* ============================================================
+   КАЛИБРОВКА
+   ============================================================ */
 const CFG = {
-  ideal: { thirds:1.0, wh:0.80, eyeSpace:1.0, noseW:1.0, lip:0.60, mouthNose:1.5, tilt:6 },
-  tol:   { thirds:0.25, wh:0.12, eyeSpace:0.25, noseW:0.25, lip:0.25, mouthNose:0.5, tilt:6, asym:0.06 },
-  jawAngle:[105,145],        // градусы: <=105 -> 100 баллов, >=145 -> 0
-  cheekJaw:[1.05,1.30],      // отношение ширины скул к ширине челюсти
+  maxYaw: 0.15,   // допустимый поворот головы на анфасе (0 = строго прямо)
+
+  /* --- ГАРМОНИЯ: система тиров из гайда "Frontal Facial Harmony" ---
+     Для каждого замера:
+       range  — диапазон 1-го тира (M — мужской, F — женский, all — для всех)
+       edges  — верхние границы ОТКЛОНЕНИЯ от диапазона для тиров 2, 3, 4...
+       bands  — [тир, от, до] абсолютные значения для остальных тиров
+       floors — нижние границы по тирам (для замеров "чем больше, тем лучше")
+       points — баллы за тиры 1..N
+     Итог = сумма баллов / сумма максимумов включённых замеров. */
+  harmony: {
+    hairlineExtend: 0.0,  // линия роста волос: 0 = верх сетки (точка 10); поднимайте (напр. 0.15), если лоб занижен
+    lm: { zyg:[234,454], gon:[58,288], temple:[21,251], nose:[129,358] }, // номера точек MediaPipe
+    metrics: {
+      esr:       { label:'Eye separation ratio (зрачки / внешние углы глаз, %)', enabled:true,
+                   range:{M:[44.3,47.7],F:[45,47.9]}, edges:[0.5,1,1.5,2.3,2.5],
+                   points:[12.20,10.98,6.59,3.66,-10.98,-65.88,-97.5] },
+      thirds:    { label:'Facial thirds (трети лица, %)', enabled:true,
+                   range:{all:[30,36]}, edges:[1,2,3,4],
+                   points:[19.83,17.84,9.91,5.95,-5.95,-11.90] },
+      canthal:   { label:'Canthal tilt (°)', enabled:true,
+                   range:{M:[5,8.5],F:[6,9.5]}, edges:[1.25,3], bands:[[4,0,99],[5,-2,0],[6,-99,-2]],
+                   points:[12.35,11.12,6.18,3.71,-3.71,-7.40] },
+      fwhr:      { label:'FWHR', enabled:true,
+                   range:{all:[1.9,2.06]}, edges:[0.07,0.10,0.12],
+                   bands:[[5,2.18,2.23],[5,1.70,1.78],[6,2.23,99],[7,0,1.70]],
+                   points:[18.30,16.47,9.15,5.49,-16.47,-49.41,-85] },
+      jfa:       { label:'Jaw frontal angle (°)', enabled:true,
+                   range:{M:[84,95],F:[86,97]}, edges:[3,5,10,15,20],
+                   points:[9.15,8.24,4.58,2.75,-4.58,-9.15,-15] },
+      cheek:     { label:'Cheekbone setness (%)', enabled:true,
+                   floors:[81,76,70,66,60,56],
+                   points:[20,10,5,2.5,0,-2.5,-5] },
+      faceHW:    { label:'Total facial height / width', enabled:true,
+                   range:{M:[1.33,1.38],F:[1.29,1.33]}, edges:[0.05,0.08,0.10,0.12,0.16],
+                   points:[20,10,5,2.5,0,-2.5,-5] },
+      bigonial:  { label:'Bigonial width (% от скул)', enabled:true,
+                   range:{M:[85,92],F:[82,89]}, edges:[2,5,7,11,16],
+                   points:[20.59,18.53,10.29,6.18,-18.53,-46.32,-65] },
+      chinPhil:  { label:'Chin to philtrum', enabled:true,
+                   range:{M:[2.05,2.55],F:[2.0,2.5]}, edges:[0.10,0.25,0.5,1],
+                   points:[12.96,11.67,6.48,3.89,-1.95,-3.89] },
+      mouthNose: { label:'Mouth to nose width', enabled:true,
+                   range:{M:[1.38,1.53],F:[1.45,1.67]}, edges:[0.04,0.08,0.12,0.16],
+                   points:[12.35,11.12,6.18,3.71,-3.71,-7.40] },
+      midface:   { label:'Midface ratio', enabled:true,
+                   range:{M:[0.93,1.01],F:[1.0,1.1]}, edges:[0.02,0.05,0.08,0.13],
+                   points:[11.90,10.71,5.95,3.57,-3.57,-7.14] },
+      eyeSpace:  { label:'Eye spacing (one eye test)', enabled:true,
+                   range:{all:[0.95,1.05]}, edges:[0.03,0.08,0.13,0.20],
+                   points:[12.20,10.98,6.59,3.66,-10.98,-65.88] },
+      eyeAspect: { label:'Eye aspect ratio', enabled:true,
+                   range:{M:[2.8,3.6],F:[2.5,3.3]}, edges:[0.2,0.4,0.6,0.8],
+                   points:[18.30,16.47,9.15,5.49,-5.49,-10.98] },
+      lipRatio:  { label:'Lower lip / upper lip', enabled:true,
+                   range:{all:[1.4,2]}, edges:[0.2,0.4,0.6,0.8],
+                   points:[5,2.5,1.25,0,-1.25,-2.5] },
+      iaaDev:    { label:'Deviation IAA to JFA (°)', enabled:true,   // ПРЕДПОЛОЖЕНИЕ: IAA = угол в точке под носом к внешним углам глаз
+                   range:{all:[0,5]}, edges:[5,10,13,15],
+                   points:[7.5,3.75,1.88,0,-1.88,-3.75] },
+      bitemporal:{ label:'Bitemporal width (% от скул)', enabled:true,
+                   range:{M:[84,95],F:[79,92]}, edges:[3,5,8,13],
+                   points:[7.5,3.75,1.88,0,-1.88,-3.75] },
+      lowerThird:{ label:'Lower third proportion (%)', enabled:true,
+                   range:{all:[30,36]}, edges:[1,2,3,4],
+                   points:[5,2.5,1.25,0,-1.25,-2.5] },
+
+      /* Выключены: данные из гайда внесены, но замер пока не реализован */
+      neck:      { label:'Neck width', enabled:false, why:'шея не входит в ключевые точки лица',
+                   range:{M:[90,999],F:[75,85]}, edges:[5,10,15,20],
+                   points:[19.06,17.16,9.53,5.72,-17.16,-34.31] },
+      browSet:   { label:'Eyebrow setness', enabled:false, why:'в гайде формула замера только на картинке, нужно уточнить',
+                   ceilings:{M:[0.66,0.95,1.20,1.50,1.80],F:[0.85,1.20,1.50,1.80,2.0]},
+                   points:[19.83,17.84,9.91,5.95,-5.95,-11.90] },
+      browTilt:  { label:'Eyebrow tilt (°)', enabled:false, why:'в гайде неясно, между какими точками брови измеряется угол',
+                   range:{M:[5,13],F:[11,19]}, edges:[5],
+                   points:[10,5,2.5,0,-2.5,-5] }
+    }
+  },
+
+  /* --- Остальные параметры (без изменений) --- */
+  ideal: { eyeSpace:1.0, noseW:1.0, lip:0.60, mouthNose:1.5, tilt:6 },
+  tol:   { eyeSpace:0.25, noseW:0.25, lip:0.25, mouthNose:0.5, tilt:6 },
+  jawAngle:[105,145],
+  cheekJaw:[1.05,1.30],
   male:{ jawRatio:[0.72,0.90], fwhr:[1.6,2.1], brow:[0.07,0.045], lowerFace:[0.40,0.50] }
 };
 
@@ -82,11 +176,74 @@ const gauss = (v,i,t)=>100*Math.exp(-(((v-i)/t)**2));
 const lin = (v,[a,b])=>Math.max(0,Math.min(1,(v-a)/(b-a)));
 const avg = a=>a.reduce((s,x)=>s+x,0)/a.length;
 const d = (a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const mid = (a,b)=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
 const ang = (c,a,b)=>{const v1=[a.x-c.x,a.y-c.y],v2=[b.x-c.x,b.y-c.y];
-  return Math.acos((v1[0]*v2[0]+v1[1]*v2[1])/(Math.hypot(...v1)*Math.hypot(...v2)))*180/Math.PI};
+  return Math.acos(Math.max(-1,Math.min(1,(v1[0]*v2[0]+v1[1]*v2[1])/(Math.hypot(...v1)*Math.hypot(...v2)))))*180/Math.PI};
 
+/* ---- Гармония по гайду ---- */
+function tierOf(m, v, sex){
+  const n = m.points.length;
+  if (m.floors){ const i=m.floors.findIndex(f=>v>=f); return i<0? n : i+1; }
+  if (m.ceilings){ const i=m.ceilings[sex].findIndex(c=>v<=c); return i<0? n : i+1; }
+  const [lo,hi] = m.range[sex] || m.range.all;
+  if (v>=lo && v<=hi) return 1;
+  const dev = v<lo ? lo-v : v-hi;
+  const k = m.edges.findIndex(e=>dev<=e);
+  if (k>=0) return k+2;
+  for (const [t,a,b] of (m.bands||[])) if (v>=a && v<=b) return t;
+  return n;
+}
+
+function measureHarmony(P){
+  const G = CFG.harmony, lm = G.lm;
+  const W = d(P[lm.zyg[0]],P[lm.zyg[1]]);
+  const ipd = d(P[468],P[473]), pupY = (P[468].y+P[473].y)/2;
+  const outerW = d(P[33],P[263]);
+  const eyeW = (d(P[33],P[133])+d(P[263],P[362]))/2;
+  const eyeH = (d(P[159],P[145])+d(P[386],P[374]))/2;
+  const sto = mid(P[13],P[14]);
+  const browY = (P[105].y+P[334].y)/2;
+  const hairY = P[10].y - (P[9].y-P[10].y)*G.hairlineExtend;
+  const up = P[9].y-hairY, md = P[2].y-P[9].y, lw = P[152].y-P[2].y, tot = up+md+lw;
+  const tilt = (Math.atan2(P[133].y-P[33].y,Math.abs(P[33].x-P[133].x)) +
+                Math.atan2(P[362].y-P[263].y,Math.abs(P[263].x-P[362].x)))/2*180/Math.PI;
+  const jfa = ang(P[152],P[lm.gon[0]],P[lm.gon[1]]);
+  const iaa = ang(P[2],P[33],P[263]);
+  const zygY = (P[lm.zyg[0]].y+P[lm.zyg[1]].y)/2;
+  return {
+    esr: ipd/outerW*100,
+    thirds: [up/tot*100, md/tot*100, lw/tot*100],
+    canthal: tilt,
+    fwhr: W/(P[0].y-browY),
+    jfa,
+    cheek: (sto.y-zygY)/(sto.y-pupY)*100,
+    faceHW: (P[152].y-hairY)/W,
+    bigonial: d(P[lm.gon[0]],P[lm.gon[1]])/W*100,
+    chinPhil: d(P[17],P[152])/d(P[2],P[0]),
+    mouthNose: d(P[61],P[291])/d(P[lm.nose[0]],P[lm.nose[1]]),
+    midface: ipd/(sto.y-pupY),
+    eyeSpace: d(P[133],P[362])/eyeW,
+    eyeAspect: eyeW/eyeH,
+    lipRatio: d(P[14],P[17])/d(P[0],P[13]),
+    iaaDev: Math.abs(iaa-jfa),
+    bitemporal: d(P[lm.temple[0]],P[lm.temple[1]])/W*100,
+    lowerThird: d(P[2],sto)/d(P[2],P[152])*100
+  };
+}
+
+function harmonyScore(P, sex){
+  const v = measureHarmony(P);
+  let got=0, max=0;
+  for (const [k,m] of Object.entries(CFG.harmony.metrics)){
+    if(!m.enabled) continue;
+    const pts = avg([].concat(v[k]).map(x=>m.points[tierOf(m,x,sex)-1]));
+    got += pts; max += m.points[0];
+  }
+  return 100*Math.max(0,Math.min(1,got/max));
+}
+
+/* ---- Анализ одного фото ---- */
 function analyze(L, male, profile){
-  // выравниваем крен головы по линии глаз
   const roll = Math.atan2(L[263].y-L[33].y, L[263].x-L[33].x);
   const c=Math.cos(-roll), s=Math.sin(-roll);
   const P = L.map(p=>({x:p.x*c-p.y*s, y:p.x*s+p.y*c}));
@@ -97,22 +254,14 @@ function analyze(L, male, profile){
   const mouthW = d(P[61],P[291]);
   const jawW = d(P[58],P[288]);
 
-  // Гармония
-  const mid = (P[168].x+P[2].x+P[152].x)/3;
-  const pairs=[[33,263],[61,291],[234,454],[58,288],[105,334],[129,358]];
-  const asym = avg(pairs.map(([a,b])=>Math.abs((mid-P[a].x)-(P[b].x-mid))))/W;
-  const parts=[
-    gauss(d(P[168],P[2])/d(P[2],P[152]), CFG.ideal.thirds, CFG.tol.thirds),
-    gauss(W/H, CFG.ideal.wh, CFG.tol.wh)
-  ];
-  if(!profile) parts.push(gauss(asym,0,CFG.tol.asym),gauss(asym,0,CFG.tol.asym));
-  const harmony = avg(parts);
+  // Гармония: гайд описывает только анфас, поэтому по профилю не считается
+  const harmony = profile ? null : harmonyScore(P, male?'M':'F');
 
-  // Диморфизм (маскулинность 0..1; для женского пола инвертируется)
+  // Диморфизм
   const M=CFG.male;
   const browGap = (d(P[105],P[159])+d(P[334],P[386]))/2/H;
-  const fwhr = W/Math.abs(P[0].y-(P[105].y+P[334].y)/2);
-  const m = avg([lin(jawW/W,M.jawRatio), lin(fwhr,M.fwhr), lin(browGap,M.brow), lin(d(P[2],P[152])/H,M.lowerFace)]);
+  const fw = W/Math.abs(P[0].y-(P[105].y+P[334].y)/2);
+  const m = avg([lin(jawW/W,M.jawRatio), lin(fw,M.fwhr), lin(browGap,M.brow), lin(d(P[2],P[152])/H,M.lowerFace)]);
   const dimorphism = 100*(male? m : 1-m);
 
   // Угловатость
@@ -131,35 +280,72 @@ function analyze(L, male, profile){
   return {harmony,dimorphism,angularity,features};
 }
 
-/* ---- Модель ---- */
-let landmarker;
-async function getModel(){
-  if(landmarker) return landmarker;
-  const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
-  landmarker = await FaceLandmarker.createFromOptions(fs,{
-    baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"},
-    runningMode:"IMAGE", numFaces:1
-  });
-  return landmarker;
+/* ---- Модель и чтение фото ---- */
+const errText = e => e?.message || (e instanceof Event ? `${e.type} ${e.target?.src||""}` : String(e));
+const stage = async (name, fn) => { try{ return await fn(); }catch(e){ console.error(name,e); throw new Error(`${name}: ${errText(e)}`); } };
+
+let modelPromise = null;
+function getModel(){
+  if(!modelPromise){
+    modelPromise = (async()=>{
+      const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+      return FaceLandmarker.createFromOptions(fs,{
+        baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"},
+        runningMode:"IMAGE", numFaces:1
+      });
+    })().catch(e=>{ modelPromise=null; throw e; });   // при сбое можно повторить
+  }
+  return modelPromise;
 }
-const loadImg = file => new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=rej;i.src=URL.createObjectURL(file)});
+
+// Читаем файл несколькими способами и уменьшаем до 1280px: большие фото иногда валят модель
+async function loadCanvas(file){
+  const fails=[]; let src=null;
+  try{ src = await createImageBitmap(file); }catch(e){ fails.push("bitmap: "+errText(e)); }
+  if(!src){
+    try{
+      const url = await new Promise((res,rej)=>{const fr=new FileReader(); fr.onload=()=>res(fr.result); fr.onerror=()=>rej(fr.error||new Error("FileReader")); fr.readAsDataURL(file);});
+      src = await new Promise((res,rej)=>{const i=new Image(); i.onload=()=>res(i); i.onerror=()=>rej(new Error("Image")); i.src=url;});
+    }catch(e){ fails.push("dataurl: "+errText(e)); }
+  }
+  if(!src) throw new Error(`не удалось открыть файл (${file.name||"?"}, ${file.type||"тип неизвестен"}, ${file.size} байт). ${fails.join("; ")}`);
+  const w=src.naturalWidth||src.width, h=src.naturalHeight||src.height;
+  const k=Math.min(1,1280/Math.max(w,h));
+  const cv=document.createElement("canvas");
+  cv.width=Math.round(w*k); cv.height=Math.round(h*k);
+  cv.getContext("2d").drawImage(src,0,0,cv.width,cv.height);
+  src.close?.();
+  return cv;
+}
 
 async function run(file, male, profile){
-  const img = await loadImg(file);
-  const r = (await getModel()).detect(img);
+  const cv = await stage("Чтение фото", ()=>loadCanvas(file));
+  const model = await stage("Загрузка модели", getModel);
+  const r = await stage("Распознавание лица", async()=>model.detect(cv));
   if(!r.faceLandmarks.length) throw new Error(profile
     ? "Лицо в профиле не найдено. Повернитесь чуть меньше (около 45°) или оставьте только анфас."
     : "Лицо не найдено. Нужно чёткое фото анфас при хорошем свете.");
-  const L = r.faceLandmarks[0].map(p=>({x:p.x*img.naturalWidth, y:p.y*img.naturalHeight}));
-  return analyze(L, male, profile);
+  const L = r.faceLandmarks[0].map(p=>({x:p.x*cv.width, y:p.y*cv.height}));
+  if(L.length<478) throw new Error("Модель вернула неполный набор точек лица.");
+  if(!profile){
+    const dl=Math.abs(L[1].x-L[234].x), dr=Math.abs(L[454].x-L[1].x);
+    if(Math.abs(dl-dr)/(dl+dr) > CFG.maxYaw) throw new Error("Голова повёрнута. Для анфаса смотрите прямо в камеру.");
+  }
+  return stage("Расчёт", async()=>analyze(L, male, profile));
 }
 
 /* ---- UI ---- */
 let male=true, front=null, side=null;
 const setG = m=>{male=m;$("gM").classList.toggle("on",m);$("gF").classList.toggle("on",!m)};
 $("gM").onclick=()=>setG(true); $("gF").onclick=()=>setG(false);
-const pick=(inp,img,txt,cb)=>$(inp).onchange=e=>{const f=e.target.files[0]; if(!f)return;
-  cb(f); $(img).src=URL.createObjectURL(f); $(img).classList.remove("hide"); $(txt).textContent=f.name; $("go").disabled=!front};
+const pick=(inp,img,txt,cb)=>$(inp).onchange=async e=>{
+  const f0=e.target.files[0]; if(!f0) return;
+  try{
+    const f=new File([await f0.arrayBuffer()], f0.name, {type:f0.type});   // копия в памяти, чтобы не потерять доступ к файлу
+    cb(f); $(img).src=URL.createObjectURL(f); $(img).classList.remove("hide");
+    $(txt).textContent=f0.name; $("go").disabled=!front; $("err").textContent="";
+  }catch(err){ $("err").textContent="Не удалось прочитать файл: "+errText(err)+". Попробуйте другое фото."; }
+};
 pick("fFront","pFront","tFront",f=>front=f);
 pick("fSide","pSide","tSide",f=>side=f);
 
@@ -168,19 +354,19 @@ $("go").onclick=async()=>{
   try{
     const a = await run(front,male,false);
     const b = side ? await run(side,male,true) : null;
-    const res = Object.fromEntries(Object.keys(a).map(k=>[k, b? (a[k]+b[k])/2 : a[k]]));
+    const res = { harmony:a.harmony };   // гармония только по анфасу
+    for(const k of ["dimorphism","angularity","features"]) res[k] = b ? (a[k]+b[k])/2 : a[k];
     show(res, !!b);
-  }catch(e){ $("err").textContent = e.message || "Не удалось обработать фото."; }
+  }catch(e){ console.error(e); $("err").textContent = errText(e) || "Не удалось обработать фото."; }
   $("go").disabled=false; $("go").textContent="Оценить";
 };
 
 function show(r, both){
   const names={harmony:"Гармония",dimorphism:"Диморфизм",angularity:"Угловатость",features:"Черты лица"};
-  const total = avg(Object.values(r));
-  $("mode").textContent = both ? "Среднее по анфасу и профилю" : "Только анфас";
-  $("tot").textContent = Math.round(total);
+  $("mode").textContent = both ? "Анфас + профиль (гармония только по анфасу)" : "Только анфас";
+  $("tot").textContent = finalScore(r).toFixed(1);
   $("bars").innerHTML = Object.keys(names).map(k=>
-    `<div class="row"><div class="h"><span>${names[k]}</span><b>${Math.round(r[k])}</b></div><div class="bar"><i style="width:0" data-w="${r[k]}"></i></div></div>`).join("");
+    `<div class="row"><div class="h"><span>${names[k]}</span><b>${(r[k]/10).toFixed(1)}</b></div><div class="bar"><i style="width:0" data-w="${r[k]}"></i></div></div>`).join("");
   $("setup").classList.add("hide"); $("result").classList.remove("hide");
   requestAnimationFrame(()=>document.querySelectorAll(".bar i").forEach(i=>i.style.width=i.dataset.w+"%"));
 }
