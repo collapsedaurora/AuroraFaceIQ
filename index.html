@@ -63,7 +63,7 @@ td:nth-child(n+2){text-align:right;white-space:nowrap}
       <div class="total"><b id="tot">0</b><span> / 10</span></div>
     </div>
     <div class="card" id="bars"></div>
-    <details class="card" id="dbg"></details>
+    <details class="card" id="tech-data"></details>
     <p class="note">Это развлекательная геометрическая оценка по ключевым точкам лица, а не объективная мера красоты или здоровья.</p>
     <button class="main" id="again">Загрузить другие фото</button>
   </section>
@@ -378,7 +378,7 @@ function show(r, both){
   $("bars").innerHTML = Object.keys(names).map(k=>
     `<div class="row"><div class="h"><span>${names[k]}</span><b>${(r[k]/10).toFixed(1)}</b></div><div class="bar"><i style="width:0" data-w="${r[k]}"></i></div></div>`).join("");
   const D=r.detail;
-  $("dbg").innerHTML = D ? `<summary>Технические данные гармонии (для отладки)</summary><div class="tw"><table><tr><td>Замер</td><td>Значение</td><td>Тир</td><td>Баллы</td></tr>`
+  $("tech-data").innerHTML = D ? `<summary>Технические данные гармонии (для отладки)</summary><div class="tw"><table><tr><td>Замер</td><td>Значение</td><td>Тир</td><td>Баллы</td></tr>`
     + D.rows.map(x=>`<tr><td>${x.label}</td><td>${x.val}</td><td>${x.tier}</td><td>${x.pts.toFixed(1)}</td></tr>`).join("")
     + `</table></div><p class="note">Сумма баллов: ${D.got.toFixed(1)} из ${D.max.toFixed(1)}</p>` : "";
   $("setup").classList.add("hide"); $("result").classList.remove("hide");
