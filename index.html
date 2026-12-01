@@ -34,6 +34,11 @@ button:focus-visible,.drop:focus-within{outline:2px solid var(--acc);outline-off
 .note{color:var(--mute);font-size:13px}
 .err{color:#ff7a7a;margin:8px 0}
 .hide{display:none}
+details summary{cursor:pointer;color:var(--mute)}
+.tw{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:12px;margin-top:10px}
+td{padding:4px 3px;border-top:1px solid var(--line)}
+td:nth-child(n+2){text-align:right;white-space:nowrap}
 </style>
 </head>
 <body>
@@ -58,6 +63,7 @@ button:focus-visible,.drop:focus-within{outline:2px solid var(--acc);outline-off
       <div class="total"><b id="tot">0</b><span> / 10</span></div>
     </div>
     <div class="card" id="bars"></div>
+    <details class="card" id="dbg"></details>
     <p class="note">Это развлекательная геометрическая оценка по ключевым точкам лица, а не объективная мера красоты или здоровья.</p>
     <button class="main" id="again">Загрузить другие фото</button>
   </section>
@@ -98,7 +104,7 @@ const CFG = {
     hairlineExtend: 0.0,  // линия роста волос: 0 = верх сетки (точка 10); поднимайте (напр. 0.15), если лоб занижен
     lm: { zyg:[234,454], gon:[58,288], temple:[21,251], nose:[129,358] }, // номера точек MediaPipe
     metrics: {
-      esr:       { label:'Eye separation ratio (зрачки / внешние углы глаз, %)', enabled:true,
+      esr:       { label:'Eye separation ratio (между зрачками / ширина скул, %)', enabled:true,
                    range:{M:[44.3,47.7],F:[45,47.9]}, edges:[0.5,1,1.5,2.3,2.5],
                    points:[12.20,10.98,6.59,3.66,-10.98,-65.88,-97.5] },
       thirds:    { label:'Facial thirds (трети лица, %)', enabled:true,
@@ -211,7 +217,7 @@ function measureHarmony(P){
   const iaa = ang(P[2],P[33],P[263]);
   const zygY = (P[lm.zyg[0]].y+P[lm.zyg[1]].y)/2;
   return {
-    esr: ipd/outerW*100,
+    esr: ipd/W*100,
     thirds: [up/tot*100, md/tot*100, lw/tot*100],
     canthal: tilt,
     fwhr: W/(P[0].y-browY),
@@ -233,13 +239,16 @@ function measureHarmony(P){
 
 function harmonyScore(P, sex){
   const v = measureHarmony(P);
-  let got=0, max=0;
+  let got=0, max=0; const rows=[];
   for (const [k,m] of Object.entries(CFG.harmony.metrics)){
     if(!m.enabled) continue;
-    const pts = avg([].concat(v[k]).map(x=>m.points[tierOf(m,x,sex)-1]));
-    got += pts; max += m.points[0];
+    const vals=[].concat(v[k]);
+    const tiers=vals.map(x=>tierOf(m,x,sex));
+    const pts=avg(tiers.map(t=>m.points[t-1]));
+    got+=pts; max+=m.points[0];
+    rows.push({label:m.label, val:vals.map(x=>x.toFixed(2)).join(" / "), tier:tiers.join("/"), pts});
   }
-  return 100*Math.max(0,Math.min(1,got/max));
+  return { score:100*Math.max(0,Math.min(1,got/max)), got, max, rows };
 }
 
 /* ---- Анализ одного фото ---- */
@@ -255,7 +264,8 @@ function analyze(L, male, profile){
   const jawW = d(P[58],P[288]);
 
   // Гармония: гайд описывает только анфас, поэтому по профилю не считается
-  const harmony = profile ? null : harmonyScore(P, male?'M':'F');
+  const hd = profile ? null : harmonyScore(P, male?'M':'F');
+  const harmony = hd ? hd.score : null;
 
   // Диморфизм
   const M=CFG.male;
@@ -277,7 +287,7 @@ function analyze(L, male, profile){
     gauss(d(P[0],P[13])/d(P[14],P[17]),CFG.ideal.lip,CFG.tol.lip),
     gauss(mouthW/noseW,CFG.ideal.mouthNose,CFG.tol.mouthNose)
   ]);
-  return {harmony,dimorphism,angularity,features};
+  return {harmony,harmonyDetail:hd,dimorphism,angularity,features};
 }
 
 /* ---- Модель и чтение фото ---- */
@@ -354,7 +364,7 @@ $("go").onclick=async()=>{
   try{
     const a = await run(front,male,false);
     const b = side ? await run(side,male,true) : null;
-    const res = { harmony:a.harmony };   // гармония только по анфасу
+    const res = { harmony:a.harmony, detail:a.harmonyDetail };   // гармония только по анфасу
     for(const k of ["dimorphism","angularity","features"]) res[k] = b ? (a[k]+b[k])/2 : a[k];
     show(res, !!b);
   }catch(e){ console.error(e); $("err").textContent = errText(e) || "Не удалось обработать фото."; }
@@ -367,6 +377,10 @@ function show(r, both){
   $("tot").textContent = finalScore(r).toFixed(1);
   $("bars").innerHTML = Object.keys(names).map(k=>
     `<div class="row"><div class="h"><span>${names[k]}</span><b>${(r[k]/10).toFixed(1)}</b></div><div class="bar"><i style="width:0" data-w="${r[k]}"></i></div></div>`).join("");
+  const D=r.detail;
+  $("dbg").innerHTML = D ? `<summary>Технические данные гармонии (для отладки)</summary><div class="tw"><table><tr><td>Замер</td><td>Значение</td><td>Тир</td><td>Баллы</td></tr>`
+    + D.rows.map(x=>`<tr><td>${x.label}</td><td>${x.val}</td><td>${x.tier}</td><td>${x.pts.toFixed(1)}</td></tr>`).join("")
+    + `</table></div><p class="note">Сумма баллов: ${D.got.toFixed(1)} из ${D.max.toFixed(1)}</p>` : "";
   $("setup").classList.add("hide"); $("result").classList.remove("hide");
   requestAnimationFrame(()=>document.querySelectorAll(".bar i").forEach(i=>i.style.width=i.dataset.w+"%"));
 }
