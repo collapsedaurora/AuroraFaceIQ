@@ -64,6 +64,7 @@ td:nth-child(n+2){text-align:right;white-space:nowrap}
     </div>
     <div class="card" id="bars"></div>
     <details class="card" id="tech-data"></details>
+    <details class="card" id="tech-ang"></details>
     <p class="note">Это развлекательная геометрическая оценка по ключевым точкам лица, а не объективная мера красоты или здоровья.</p>
     <button class="main" id="again">Загрузить другие фото</button>
   </section>
@@ -173,9 +174,36 @@ const CFG = {
   /* --- Остальные параметры (без изменений) --- */
   ideal: { eyeSpace:1.0, noseW:1.0, lip:0.60, mouthNose:1.5, tilt:6 },
   tol:   { eyeSpace:0.25, noseW:0.25, lip:0.25, mouthNose:0.5, tilt:6 },
-  jawAngle:[105,145],
-  cheekJaw:[1.05,1.30],
-  male:{ jawRatio:[0.72,0.90], fwhr:[1.6,2.1], brow:[0.07,0.045], lowerFace:[0.40,0.50] }
+  male:{ jawRatio:[0.72,0.90], fwhr:[1.6,2.1], brow:[0.07,0.045], lowerFace:[0.40,0.50] },
+
+  /* --- УГЛОВАТОСТЬ: 10 параметров "Рейтим" (By Rizza), тиры T1..T7 ---
+     В исходнике тиры выбираются человеком "на глаз", числовых порогов нет.
+     Здесь пороги НАЧАЛЬНЫЕ (подобраны по смыслу) и подлежат калибровке.
+       floors — "чем больше, тем лучше": нижние границы T1..T6 (ниже — T7)
+       ceils  — "чем меньше, тем лучше": верхние границы T1..T6 (выше — T7)
+       M / F / all — по полу или для всех
+     Итог = сумма баллов / сумма максимумов включённых параметров. */
+  angularity:{ metrics:{
+    mandible:{ label:'Видимость мандибулы (ширина челюсти, % от скул)', enabled:true,
+               floors:{all:[88,85,82,79,76,73]}, points:[24.75,18.56,12.38,8.42,5.45,2.97,1.5] },
+    gonion:  { label:'Острота гонионов (угол контура, °)', enabled:true,
+               ceils:{all:[138,144,150,155,160,166]}, points:[18.75,14.06,9.38,6.38,4.13,2.25,0.87] },
+    ogee:    { label:'Ogee curve (вогнутость скула→гонион, % ширины)', enabled:true,
+               floors:{all:[1.2,0.6,0,-0.6,-1.2,-2]}, points:[15.75,11.81,7.88,5.36,3.47,1.89,0.56] },
+    cheek:   { label:'Видимость скул (индекс 0..1)', enabled:true,
+               floors:{all:[0.85,0.7,0.55,0.4,0.25,0.1]}, points:[15.27,11.45,7.64,5.19,3.36,1.83,0.51] },
+    chin:    { label:'Угловатость подбородка (ширина подбородка / челюсть)', enabled:true,
+               floors:{M:[0.46,0.43,0.40,0.37,0.34,0.31]}, ceils:{F:[0.34,0.37,0.40,0.43,0.46,0.49]},
+               points:[15,11.25,7.5,5.1,3.3,1.8,0.48] },
+    fat:     { label:'Жир нижней/средней части (выпуклость челюсти, % ширины)', enabled:true,
+               ceils:{all:[1.0,1.8,2.6,3.4,4.2,5.0]}, points:[10.43,7.82,5.22,3.55,2.29,1.25,0] },
+
+    /* Выключены: по фото анфас надёжно не измеряются */
+    depth3d: { label:'3D-шность лица', enabled:false, why:'нужна глубина (профиль/3D)', points:[18.75,14.06,9.38,6.38,4.13,2.25,0.87] },
+    depth:   { label:'Глубина лица', enabled:false, why:'нужен профиль/3D', points:[17.25,12.94,8.63,5.87,3.8,2.07,0.71] },
+    ramus:   { label:'Видимость мандибулы и ramus', enabled:false, why:'ветвь челюсти не видна анфас', points:[16.75,12.56,8.38,5.7,3.69,2.01,0.66] },
+    temple:  { label:'Височная линия', enabled:false, why:'не видна по ключевым точкам', points:[12.3,9.23,6.15,4.18,2.71,1.48,0.2] }
+  } }
 };
 
 const gauss = (v,i,t)=>100*Math.exp(-(((v-i)/t)**2));
@@ -261,6 +289,45 @@ function harmonyScore(P, sex){
   return { score:100*Math.max(0,Math.min(1,got/max)), got, max, rows, extra };
 }
 
+/* ---- Угловатость ---- */
+function tierBy(m,v,sex){
+  const f=m.floors&&(m.floors[sex]||m.floors.all);
+  if(f){ const i=f.findIndex(x=>v>=x); return i<0?7:i+1; }
+  const c=m.ceils&&(m.ceils[sex]||m.ceils.all);
+  if(c){ const i=c.findIndex(x=>v<=x); return i<0?7:i+1; }
+  return 7;
+}
+function angularityScore(P, sex){
+  const Lf={zyg:234,gon:58,cm:[93,132],jaw:[172,136,150,149,176,148],lo:150,hi:93,chin:176};
+  const Rt={zyg:454,gon:288,cm:[323,361],jaw:[397,365,379,378,400,377],lo:379,hi:323,chin:400};
+  const W=d(P[234],P[454]), jawW=d(P[58],P[288]), O=P[168];
+  // вогнутость контура между скулой и гонио      (плюс = впалая щека, минус = выпуклая)
+  const ogee=S=>{ const sg=P[S.zyg].x<O.x?1:-1, A=P[S.zyg], B=P[S.gon];
+    return avg(S.cm.map(i=>{ const M=P[i]; return sg*(M.x-(A.x+(B.x-A.x)*(M.y-A.y)/(B.y-A.y))); })); };
+  // выпуклость линии челюсти от гониона до подбородка (плюс = округлая, "мягкая" челюсть)
+  const bulge=S=>{ const B=P[S.gon], C=P[152], vx=C.x-B.x, vy=C.y-B.y, n=Math.hypot(vx,vy);
+    const cr=p=>((p.x-B.x)*vy-(p.y-B.y)*vx)/n, so=Math.sign(cr(O));
+    return avg(S.jaw.map(i=>-so*cr(P[i]))); };
+  const gonA=S=>ang(P[S.gon],P[S.lo],P[S.hi]);
+  const sto=mid(P[13],P[14]), pupY=(P[468].y+P[473].y)/2, zygY=(P[234].y+P[454].y)/2;
+  const cheekH=(sto.y-zygY)/(sto.y-pupY)*100;
+  const v={
+    mandible: jawW/W*100,
+    gonion: (gonA(Lf)+gonA(Rt))/2,
+    ogee: (ogee(Lf)+ogee(Rt))/2/W*100,
+    cheek: 0.5*lin(cheekH,[56,81])+0.5*lin(W/jawW,[1.0,1.25]),
+    chin: d(P[Lf.chin],P[Rt.chin])/jawW,
+    fat: (bulge(Lf)+bulge(Rt))/2/W*100
+  };
+  let got=0,max=0; const rows=[];
+  for(const [k,m] of Object.entries(CFG.angularity.metrics)){
+    if(!m.enabled||!isFinite(v[k])) continue;
+    const t=tierBy(m,v[k],sex), pts=m.points[t-1];
+    got+=pts; max+=m.points[0]; rows.push({label:m.label,val:v[k].toFixed(2),tier:t,pts});
+  }
+  return { score: max? 100*got/max : 0, got, max, rows };
+}
+
 /* ---- Анализ одного фото ---- */
 function analyze(L, male, profile){
   const roll = Math.atan2(L[263].y-L[33].y, L[263].x-L[33].x);
@@ -285,8 +352,8 @@ function analyze(L, male, profile){
   const dimorphism = 100*(male? m : 1-m);
 
   // Угловатость
-  const jawA = (ang(P[58],P[172],P[132])+ang(P[288],P[397],P[361]))/2;
-  const angularity = 100*avg([1-lin(jawA,CFG.jawAngle), lin(W/jawW,CFG.cheekJaw)]);
+  const ad = profile ? null : angularityScore(P, male?'M':'F');
+  const angularity = ad ? ad.score : null;
 
   // Черты лица
   const tilt = (Math.atan2(P[133].y-P[33].y,Math.abs(P[133].x-P[33].x))+Math.atan2(P[362].y-P[263].y,Math.abs(P[362].x-P[263].x)))/2*180/Math.PI;
@@ -297,7 +364,7 @@ function analyze(L, male, profile){
     gauss(d(P[0],P[13])/d(P[14],P[17]),CFG.ideal.lip,CFG.tol.lip),
     gauss(mouthW/noseW,CFG.ideal.mouthNose,CFG.tol.mouthNose)
   ]);
-  return {harmony,harmonyDetail:hd,dimorphism,angularity,features};
+  return {harmony,harmonyDetail:hd,dimorphism,angularity,angDetail:ad,features};
 }
 
 /* ---- Модель и чтение фото ---- */
@@ -374,8 +441,8 @@ $("go").onclick=async()=>{
   try{
     const a = await run(front,male,false);
     const b = side ? await run(side,male,true) : null;
-    const res = { harmony:a.harmony, detail:a.harmonyDetail };   // гармония только по анфасу
-    for(const k of ["dimorphism","angularity","features"]) res[k] = b ? (a[k]+b[k])/2 : a[k];
+    const res = { harmony:a.harmony, detail:a.harmonyDetail, angDetail:a.angDetail };   // гармония только по анфасу
+    for(const k of ["dimorphism","angularity","features"]) res[k] = (b && b[k]!=null) ? (a[k]+b[k])/2 : a[k];
     show(res, !!b);
   }catch(e){ console.error(e); $("err").textContent = errText(e) || "Не удалось обработать фото."; }
   $("go").disabled=false; $("go").textContent="Оценить";
@@ -383,10 +450,14 @@ $("go").onclick=async()=>{
 
 function show(r, both){
   const names={harmony:"Гармония",dimorphism:"Диморфизм",angularity:"Угловатость",features:"Черты лица"};
-  $("mode").textContent = both ? "Анфас + профиль (гармония только по анфасу)" : "Только анфас";
+  $("mode").textContent = both ? "Анфас + профиль (гармония и угловатость только по анфасу)" : "Только анфас";
   $("tot").textContent = finalScore(r).toFixed(1);
   $("bars").innerHTML = Object.keys(names).map(k=>
     `<div class="row"><div class="h"><span>${names[k]}</span><b>${(r[k]/10).toFixed(1)}</b></div><div class="bar"><i style="width:0" data-w="${r[k]}"></i></div></div>`).join("");
+  const AD=r.angDetail;
+  $("tech-ang").innerHTML = AD ? `<summary>Технические данные угловатости (для отладки)</summary><div class="tw"><table><tr><td>Замер</td><td>Значение</td><td>Тир</td><td>Баллы</td></tr>`
+    + AD.rows.map(x=>`<tr><td>${x.label}</td><td>${x.val}</td><td>T${x.tier}</td><td>${x.pts.toFixed(1)}</td></tr>`).join("")
+    + `</table></div><p class="note">Сумма баллов: ${AD.got.toFixed(1)} из ${AD.max.toFixed(1)}</p>` : "";
   const D=r.detail;
   $("tech-data").innerHTML = D ? `<summary>Технические данные гармонии (для отладки)</summary><div class="tw"><table><tr><td>Замер</td><td>Значение</td><td>Тир</td><td>Баллы</td></tr>`
     + D.rows.map(x=>`<tr><td>${x.label}</td><td>${x.val}</td><td>${x.tier}</td><td>${x.pts.toFixed(1)}</td></tr>`).join("")
