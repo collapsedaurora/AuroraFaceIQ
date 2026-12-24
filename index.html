@@ -65,6 +65,8 @@ td:nth-child(n+2){text-align:right;white-space:nowrap}
     <div class="card" id="bars"></div>
     <details class="card" id="tech-data"></details>
     <details class="card" id="tech-ang"></details>
+    <details class="card" id="tech-dim"></details>
+    <details class="card" id="tech-feat"></details>
     <p class="note">Это развлекательная геометрическая оценка по ключевым точкам лица, а не объективная мера красоты или здоровья.</p>
     <button class="main" id="again">Загрузить другие фото</button>
   </section>
@@ -183,7 +185,8 @@ const CFG = {
        ceils  — "чем меньше, тем лучше": верхние границы T1..T6 (выше — T7)
        M / F / all — по полу или для всех
      Итог = сумма баллов / сумма максимумов включённых параметров. */
-  angularity:{ metrics:{
+  angularity:{ prior:0.6,   // ожидаемый результат по 4 неизмеримым параметрам (доля от максимума, 0..1). Выше = мягче оценка
+    metrics:{
     mandible:{ label:'Видимость мандибулы (ширина челюсти, % от скул)', enabled:true,
                floors:{all:[91.4,86,82,78,74,70]}, points:[24.75,18.56,12.38,8.42,5.45,2.97,1.5] },
     gonion:  { label:'Острота гонионов (угол контура, °)', enabled:true,
@@ -325,7 +328,12 @@ function angularityScore(P, sex){
     const t=tierBy(m,v[k],sex), pts=m.points[t-1];
     got+=pts; max+=m.points[0]; rows.push({label:m.label,val:v[k].toFixed(2),tier:t,pts});
   }
-  return { score: max? 100*got/max : 0, got, max, rows };
+  // 4 параметра из 10 (39% баллов) по анфасу не измеряются: считаем их ожидаемым "типичным" результатом,
+  // иначе хорошие замеры по 6 параметрам автоматически дают завышенный итог
+  const total=Object.values(CFG.angularity.metrics).reduce((s,m)=>s+m.points[0],0);
+  const f=max? got/max : 0, w=max/total, pr=CFG.angularity.prior;
+  const note=`Измеряемая часть (${(w*100).toFixed(0)}% баллов): ${(f*100).toFixed(0)}%. Неизмеримая часть (${((1-w)*100).toFixed(0)}%): прогноз ${(pr*100).toFixed(0)}%.`;
+  return { score: 100*(w*f+(1-w)*pr), got, max, rows, note };
 }
 
 /* ---- Анализ одного фото ---- */
@@ -364,7 +372,23 @@ function analyze(L, male, profile){
     gauss(d(P[0],P[13])/d(P[14],P[17]),CFG.ideal.lip,CFG.tol.lip),
     gauss(mouthW/noseW,CFG.ideal.mouthNose,CFG.tol.mouthNose)
   ]);
-  return {harmony,harmonyDetail:hd,dimorphism,angularity,angDetail:ad,features};
+  // --- данные для отладочных таблиц (только отображение, на оценки не влияют) ---
+  const dimRows = [
+    ["Ширина челюсти / ширина скул", jawW/W, M.jawRatio],
+    ["Ширина скул / высота «верхняя губа – брови» (FWHR)", fw, M.fwhr],
+    ["Расстояние бровь – верхнее веко / высота лица", browGap, M.brow],
+    ["Нижняя часть лица (нос – подбородок) / высота лица", d(P[2],P[152])/H, M.lowerFace]
+  ].map(([label,v,rg])=>({label, val:v.toFixed(3), norm:`${rg[0]} → ${rg[1]}`, pts:100*lin(v,rg)}));
+  const dimDetail = { rows:dimRows, note:`Индекс маскулинности: ${(m*100).toFixed(0)}% (среднее четырёх долей). Пол: ${male?'мужской, оценка = индекс':'женский, оценка = 100 − индекс'} → ${dimorphism.toFixed(0)}. «Ориентир» — значения, которым соответствуют 0% и 100% доли.` };
+  const featRows = [
+    ["Наклон глаз (canthal tilt), °", tilt, CFG.ideal.tilt, CFG.tol.tilt],
+    ["Межглазное расстояние / ширина глаза", inter/eyeW, CFG.ideal.eyeSpace, CFG.tol.eyeSpace],
+    ["Ширина носа / межглазное расстояние", noseW/inter, CFG.ideal.noseW, CFG.tol.noseW],
+    ["Верхняя губа / нижняя губа", d(P[0],P[13])/d(P[14],P[17]), CFG.ideal.lip, CFG.tol.lip],
+    ["Ширина рта / ширина носа", mouthW/noseW, CFG.ideal.mouthNose, CFG.tol.mouthNose]
+  ].map(([label,v,i,t])=>({label, val:v.toFixed(2), norm:`${i} ± ${t}`, pts:gauss(v,i,t)}));
+  const featDetail = { rows:featRows, note:`Среднее по пяти замерам: ${avg(featRows.map(x=>x.pts)).toFixed(0)}. «Ориентир» — идеал ± допуск; балл 100 при совпадении с идеалом, дальше убывает.` };
+  return {harmony,harmonyDetail:hd,dimorphism,angularity,angDetail:ad,features,dimDetail,featDetail};
 }
 
 /* ---- Модель и чтение фото ---- */
@@ -441,7 +465,7 @@ $("go").onclick=async()=>{
   try{
     const a = await run(front,male,false);
     const b = side ? await run(side,male,true) : null;
-    const res = { harmony:a.harmony, detail:a.harmonyDetail, angDetail:a.angDetail };   // гармония только по анфасу
+    const res = { harmony:a.harmony, detail:a.harmonyDetail, angDetail:a.angDetail, dimDetail:a.dimDetail, featDetail:a.featDetail };   // гармония только по анфасу
     for(const k of ["dimorphism","angularity","features"]) res[k] = (b && b[k]!=null) ? (a[k]+b[k])/2 : a[k];
     show(res, !!b);
   }catch(e){ console.error(e); $("err").textContent = errText(e) || "Не удалось обработать фото."; }
@@ -457,7 +481,12 @@ function show(r, both){
   const AD=r.angDetail;
   $("tech-ang").innerHTML = AD ? `<summary>Технические данные угловатости (для отладки)</summary><div class="tw"><table><tr><td>Замер</td><td>Значение</td><td>Тир</td><td>Баллы</td></tr>`
     + AD.rows.map(x=>`<tr><td>${x.label}</td><td>${x.val}</td><td>T${x.tier}</td><td>${x.pts.toFixed(1)}</td></tr>`).join("")
-    + `</table></div><p class="note">Сумма баллов: ${AD.got.toFixed(1)} из ${AD.max.toFixed(1)}</p>` : "";
+    + `</table></div><p class="note">Сумма баллов: ${AD.got.toFixed(1)} из ${AD.max.toFixed(1)}<br>${AD.note}</p>` : "";
+  const dbgTable=(id,title,X)=>{ $(id).innerHTML = X ? `<summary>${title}</summary><div class="tw"><table><tr><td>Замер</td><td>Значение</td><td>Ориентир</td><td>Балл</td></tr>`
+    + X.rows.map(x=>`<tr><td>${x.label}</td><td>${x.val}</td><td>${x.norm}</td><td>${x.pts.toFixed(0)}</td></tr>`).join("")
+    + `</table></div><p class="note">${X.note}</p>` : ""; };
+  dbgTable("tech-dim","Технические данные диморфизма (для отладки, по анфасу)",r.dimDetail);
+  dbgTable("tech-feat","Технические данные черт лица (для отладки, по анфасу)",r.featDetail);
   const D=r.detail;
   $("tech-data").innerHTML = D ? `<summary>Технические данные гармонии (для отладки)</summary><div class="tw"><table><tr><td>Замер</td><td>Значение</td><td>Тир</td><td>Баллы</td></tr>`
     + D.rows.map(x=>`<tr><td>${x.label}</td><td>${x.val}</td><td>${x.tier}</td><td>${x.pts.toFixed(1)}</td></tr>`).join("")
